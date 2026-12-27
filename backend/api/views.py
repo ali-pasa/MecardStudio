@@ -4,6 +4,7 @@ import logging
 import uuid
 from django.core import signing
 from django.db import transaction
+from django.db.models import Max
 from rest_framework import viewsets, status
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -13,12 +14,18 @@ from django.utils.text import slugify
 from django.utils import timezone
 
 from .audit import apply_request_audit, get_request_ip, request_audit_values
-from .models import User, Company, CompanyBrandPreference, Card, CardCategory
-from .serializers import UserSerializer, CompanySerializer, CardSerializer
+from .models import User, Company, CompanyBrandPreference, Card, CardCategory, CardPromptHistory
+from .serializers import (
+    UserSerializer,
+    CompanySerializer,
+    CardSerializer,
+    CardPromptHistorySerializer,
+)
 from .services.extraction import run_full_extraction
 from django.conf import settings
 from .services.card_generation import (
     CARD_DESIGN_DIRECTIONS,
+    edit_card_template,
     generate_card_variants,
     pick_design_directions,
     repair_missing_fields,
@@ -32,6 +39,68 @@ from .services.card_generation import (
     card_fields_for_category,
     card_placeholder,
 )
+
+PREVIEW_TOKEN_SALT = "api.card-preview"
+PREVIEW_TOKEN_MAX_AGE = 3600
+MAX_EDIT_INSTRUCTION_LENGTH = 1000
+
+
+def _preview_signer():
+    return signing.TimestampSigner(salt=PREVIEW_TOKEN_SALT)
+
+
+def _sign_preview(payload):
+    return _preview_signer().sign_object(payload, compress=True)
+
+
+def _unsign_preview(token):
+    return _preview_signer().unsign_object(token, max_age=PREVIEW_TOKEN_MAX_AGE)
+
+
+def _is_quota_error(exc):
+    error_text = str(exc)
+    return (
+        getattr(exc, "status_code", None) == 429
+        or "429" in error_text
+        or "RESOURCE_EXHAUSTED" in error_text.upper()
+        or "RATE_LIMIT" in error_text.upper()
+    )
+
+
+def _public_history_entry(entry):
+    if not isinstance(entry, dict):
+        return None
+    return {
+        "sequence": entry.get("sequence"),
+        "action": entry.get("action"),
+        "prompt": entry.get("prompt") or "",
+        "edit_mode": entry.get("edit_mode") or "generate",
+        "provider": entry.get("provider") or "",
+        "model_name": entry.get("model_name") or "",
+        "input_tokens": entry.get("input_tokens"),
+        "output_tokens": entry.get("output_tokens"),
+        "latency_ms": entry.get("latency_ms"),
+        "created_at": entry.get("created_at"),
+    }
+
+
+def _next_history_sequence(card):
+    latest = card.prompt_histories.aggregate(m=Max("sequence"))["m"] or 0
+    return latest + 1
+
+
+def _divide_usage(value, count):
+    if value is None or count <= 0:
+        return None
+    return round(value / count)
+
+
+def _parse_history_created_at(value):
+    if not value:
+        return None
+    from django.utils.dateparse import parse_datetime
+    parsed = parse_datetime(str(value))
+    return parsed
 
 class RequestAuditViewSetMixin:
     def perform_create(self, serializer):
@@ -273,6 +342,7 @@ class CardViewSet(viewsets.ModelViewSet):
         generated = []
         for start in range(0, len(directions), per_call):
             batch = directions[start:start + per_call]
+            batch_telemetry = {}
             try:
                 htmls = generate_card_variants(
                     company=company,
@@ -281,15 +351,11 @@ class CardViewSet(viewsets.ModelViewSet):
                     directions=batch,
                     user_prompt=user_prompt,
                     reference_image_url=reference_image_url,
+                    telemetry_out=batch_telemetry,
                 )
             except Exception as exc:
                 error_text = str(exc)
-                is_quota_error = (
-                    getattr(exc, "status_code", None) == 429
-                    or "429" in error_text
-                    or "RESOURCE_EXHAUSTED" in error_text.upper()
-                    or "RATE_LIMIT" in error_text.upper()
-                )
+                is_quota_error = _is_quota_error(exc)
                 logging.getLogger(__name__).warning(
                     "Card generation batch starting at variant %s failed: %s",
                     start + 1,
@@ -315,24 +381,57 @@ class CardViewSet(viewsets.ModelViewSet):
                     + (" (quota or rate limit)." if is_quota_error else ".")
                 )
                 break
-            generated.extend(zip(batch, htmls))
+            batch_size = max(len(batch), 1)
+            for design, html in zip(batch, htmls):
+                generated.append((design, html, batch_telemetry, batch_size))
 
-        for index, (design, html) in enumerate(generated):
+        created_iso = timezone.now().isoformat()
+        for index, (design, html, batch_telemetry, batch_size) in enumerate(generated):
+            used_mock_fallback = False
             html = repair_missing_fields(html, required_fields)
             if not html or not is_renderable_card_template(html, required_fields):
                 html = render_mock_card_template(
                     company, brand, generation_category, design["key"]
                 )
+                used_mock_fallback = True
 
             html = ensure_card_styling(html, generation_category)
             variant_name = f"{request.data.get('name') or 'Untitled Card'} (Variant {index + 1})"
-            preview_token = signing.TimestampSigner(salt="api.card-preview").sign_object({
+            initial_entry = {
+                "sequence": 1,
+                "action": "generate",
+                "prompt": user_prompt,
+                "edit_mode": (
+                    "mock"
+                    if used_mock_fallback
+                    else (batch_telemetry.get("edit_mode") or "generate")
+                ),
+                "patch_payload": None,
+                "provider": "mock" if used_mock_fallback else (batch_telemetry.get("provider") or ""),
+                "model_name": (
+                    "mock-local" if used_mock_fallback else (batch_telemetry.get("model_name") or "")
+                ),
+                "input_tokens": (
+                    0 if used_mock_fallback
+                    else _divide_usage(batch_telemetry.get("input_tokens"), batch_size)
+                ),
+                "output_tokens": (
+                    0 if used_mock_fallback
+                    else _divide_usage(batch_telemetry.get("output_tokens"), batch_size)
+                ),
+                "latency_ms": (
+                    0 if used_mock_fallback else batch_telemetry.get("latency_ms")
+                ),
+                "created_at": created_iso,
+            }
+            preview_token = _sign_preview({
                 "company_id": company.pk,
                 "category_id": category.pk,
                 "name": variant_name,
                 "html_content": html,
                 "orientation": orientation,
                 "design_key": design["key"],
+                "prompt_history": [initial_entry],
             })
             variants.append({
                 "id": f"variant-{uuid.uuid4().hex}",
@@ -345,6 +444,7 @@ class CardViewSet(viewsets.ModelViewSet):
                 "aspect_ratio": generation_category.default_aspect_ratio,
                 "design_key": design["key"],
                 "design_label": design["label"],
+                "history": [_public_history_entry(initial_entry)],
             })
 
         return Response(
@@ -388,20 +488,33 @@ class CardViewSet(viewsets.ModelViewSet):
         instruction = (request.data.get("instruction") or "").strip()
         if not instruction:
             return Response({"error": "instruction is required."}, status=status.HTTP_400_BAD_REQUEST)
+        if len(instruction) > MAX_EDIT_INSTRUCTION_LENGTH:
+            return Response(
+                {"error": f"Instruction must be {MAX_EDIT_INSTRUCTION_LENGTH} characters or fewer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         metadata = card.meta_data if isinstance(card.meta_data, dict) else {}
         category = category_for_card_orientation(card.category, metadata.get("orientation"))
         try:
-            html = generate_card_template(
+            result = edit_card_template(
                 card.company,
                 getattr(card.company, "brand_preference", None),
                 category,
-                extra_instruction=instruction,
                 previous_html=card.html_content,
+                instruction=instruction,
             )
         except Exception as exc:
+            if _is_quota_error(exc):
+                return Response(
+                    {"error": (
+                        "The AI provider rejected this edit with a quota or "
+                        "rate-limit error. Try again shortly."
+                    )},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
             return Response({"error": f"Edit failed: {exc}"}, status=status.HTTP_502_BAD_GATEWAY)
         required_fields = card_fields_for_category(category, card.company)
-        html = repair_missing_fields(html, required_fields)
+        html = repair_missing_fields(result["html"], required_fields)
         if not is_renderable_card_template(html, required_fields):
             # Keep the existing card rather than saving a broken edit.
             return Response(
@@ -409,9 +522,33 @@ class CardViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
         html = ensure_card_styling(html, category)
-        card.html_content = html
-        card.save(update_fields=["html_content"])
-        return Response(self.get_serializer(card).data, status=status.HTTP_200_OK)
+        with transaction.atomic():
+            card.html_content = html
+            apply_request_audit(card, request, creating=False)
+            card.save(update_fields=["html_content", "updated_at", "updated_by", "ip_address"])
+            history_row = CardPromptHistory.objects.create(
+                card=card,
+                sequence=_next_history_sequence(card),
+                action="edit",
+                prompt=instruction,
+                edit_mode=result["edit_mode"],
+                patch_payload=result["patch_payload"],
+                html_snapshot=html,
+                provider=result["provider"],
+                model_name=result["model_name"],
+                input_tokens=result["input_tokens"],
+                output_tokens=result["output_tokens"],
+                latency_ms=result["latency_ms"],
+                **request_audit_values(request, creating=True),
+            )
+        data = self.get_serializer(card).data
+        data["preview_html"] = render_preview_html(html, category, card.company)
+        data["edit_mode"] = result["edit_mode"]
+        data["history_entry"] = CardPromptHistorySerializer(history_row).data
+        data["history"] = CardPromptHistorySerializer(
+            card.prompt_histories.order_by("sequence", "id"), many=True
+        ).data
+        return Response(data, status=status.HTTP_200_OK)
 
     @action(detail=True, methods=["post"], url_path="regenerate")
     def regenerate(self, request, pk=None):
@@ -432,6 +569,14 @@ class CardViewSet(viewsets.ModelViewSet):
                 design_direction=direction["key"],
             )
         except Exception as exc:
+            if _is_quota_error(exc):
+                return Response(
+                    {"error": (
+                        "The AI provider rejected this request with a quota or "
+                        "rate-limit error. Try again shortly."
+                    )},
+                    status=status.HTTP_429_TOO_MANY_REQUESTS,
+                )
             return Response({"error": f"Regeneration failed: {exc}"}, status=status.HTTP_502_BAD_GATEWAY)
         required_fields = card_fields_for_category(category, card.company)
         html = repair_missing_fields(html, required_fields)
@@ -441,14 +586,109 @@ class CardViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_502_BAD_GATEWAY,
             )
         html = ensure_card_styling(html, category)
-        card.meta_data = {**metadata, "design_key": direction["key"]}
-        card.html_content = html
-        card.save(update_fields=["html_content", "meta_data"])
-        return Response(self.get_serializer(card).data, status=status.HTTP_200_OK)
+        with transaction.atomic():
+            card.meta_data = {**metadata, "design_key": direction["key"]}
+            card.html_content = html
+            apply_request_audit(card, request, creating=False)
+            card.save(update_fields=["html_content", "meta_data", "updated_at", "updated_by", "ip_address"])
+            history_row = CardPromptHistory.objects.create(
+                card=card,
+                sequence=_next_history_sequence(card),
+                action="regenerate",
+                prompt=(request.data.get("user_prompt") or "").strip(),
+                edit_mode="regenerate",
+                html_snapshot=html,
+                meta_data={"design_key": direction["key"]},
+                **request_audit_values(request, creating=True),
+            )
+        data = self.get_serializer(card).data
+        data["preview_html"] = render_preview_html(html, category, card.company)
+        data["history_entry"] = CardPromptHistorySerializer(history_row).data
+        data["history"] = CardPromptHistorySerializer(
+            card.prompt_histories.order_by("sequence", "id"), many=True
+        ).data
+        return Response(data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=["get"], url_path="history")
+    def history(self, request, pk=None):
+        """List ordered prompt history for a saved card."""
+        card = self.get_object()
+        entries = card.prompt_histories.order_by("sequence", "id")
+        return Response(
+            {
+                "card_id": card.pk,
+                "history": CardPromptHistorySerializer(entries, many=True).data,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=["post"], url_path="revert")
+    def revert(self, request, pk=None):
+        """Restore a saved card to a previous prompt history snapshot (0 AI tokens)."""
+        card = self.get_object()
+        history_id = request.data.get("history_id")
+        sequence = request.data.get("sequence")
+        if history_id is None and sequence is None:
+            return Response(
+                {"error": "Provide history_id or sequence to revert to."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        qs = card.prompt_histories
+        try:
+            if history_id is not None:
+                target = qs.get(pk=int(history_id))
+            else:
+                target = qs.get(sequence=int(sequence))
+        except (CardPromptHistory.DoesNotExist, TypeError, ValueError):
+            return Response(
+                {"error": "Requested history entry was not found for this card."},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not (target.html_snapshot or "").strip():
+            return Response(
+                {"error": "That history entry does not have a saved HTML snapshot."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        metadata = card.meta_data if isinstance(card.meta_data, dict) else {}
+        category = category_for_card_orientation(card.category, metadata.get("orientation"))
+        restored_html = ensure_card_styling(target.html_snapshot, category)
+        with transaction.atomic():
+            card.html_content = restored_html
+            apply_request_audit(card, request, creating=False)
+            card.save(update_fields=["html_content", "updated_at", "updated_by", "ip_address"])
+            revert_row = CardPromptHistory.objects.create(
+                card=card,
+                sequence=_next_history_sequence(card),
+                action="revert",
+                prompt=f"Reverted to step #{target.sequence}",
+                edit_mode="revert",
+                html_snapshot=restored_html,
+                provider="system",
+                model_name="snapshot-restore",
+                input_tokens=0,
+                output_tokens=0,
+                latency_ms=0,
+                meta_data={
+                    "reverted_to_history_id": target.pk,
+                    "reverted_to_sequence": target.sequence,
+                },
+                **request_audit_values(request, creating=True),
+            )
+        data = self.get_serializer(card).data
+        data["preview_html"] = render_preview_html(restored_html, category, card.company)
+        data["reverted_to_sequence"] = target.sequence
+        data["history_entry"] = CardPromptHistorySerializer(revert_row).data
+        data["history"] = CardPromptHistorySerializer(
+            card.prompt_histories.order_by("sequence", "id"), many=True
+        ).data
+        return Response(data, status=status.HTTP_200_OK)
 
     @action(detail=False, methods=["post"], url_path="save-generated")
     def save_generated(self, request):
-        """Save all selected generated previews after the user confirms them."""
+        """Save all selected generated previews and their initial prompt history."""
         preview_tokens = request.data.get("preview_tokens")
         if (
             not isinstance(preview_tokens, list)
@@ -466,11 +706,10 @@ class CardViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        signer = signing.TimestampSigner(salt="api.card-preview")
         previews = []
         try:
             for preview_token in preview_tokens:
-                preview = signer.unsign_object(preview_token, max_age=3600)
+                preview = _unsign_preview(preview_token)
                 if not isinstance(preview, dict):
                     raise ValueError("Invalid card preview.")
                 previews.append(preview)
@@ -497,7 +736,8 @@ class CardViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        cards_to_create = []
+        audit_values = request_audit_values(request, creating=True)
+        prepared_cards = []
         for preview in previews:
             name = preview.get("name")
             html_content = preview.get("html_content")
@@ -506,7 +746,8 @@ class CardViewSet(viewsets.ModelViewSet):
                     {"error": "A selected card preview is invalid. Generate the options again."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            cards_to_create.append(Card(
+
+            card = Card(
                 company=company,
                 category=category,
                 name=name,
@@ -522,8 +763,23 @@ class CardViewSet(viewsets.ModelViewSet):
                     ),
                 },
                 is_active=True,
-                **request_audit_values(request, creating=True),
-            ))
+                **audit_values,
+            )
+            prompt_history = preview.get("prompt_history")
+            if not isinstance(prompt_history, list) or not prompt_history:
+                prompt_history = [{
+                    "sequence": 1,
+                    "action": "generate",
+                    "prompt": "",
+                    "edit_mode": "generate",
+                    "patch_payload": None,
+                    "provider": "",
+                    "model_name": "",
+                    "input_tokens": None,
+                    "output_tokens": None,
+                    "latency_ms": None,
+                }]
+            prepared_cards.append((card, prompt_history))
 
         with transaction.atomic():
             Card.objects.filter(company=company, category=category).update(
@@ -533,9 +789,32 @@ class CardViewSet(viewsets.ModelViewSet):
                 ip_address=get_request_ip(request),
             )
             cards = []
-            for card in cards_to_create:
+            history_rows = []
+            for card, prompt_history in prepared_cards:
                 card.save(force_insert=True)
                 cards.append(card)
+                total_steps = len(prompt_history)
+                for idx, entry in enumerate(prompt_history, start=1):
+                    if not isinstance(entry, dict):
+                        continue
+                    seq = int(entry.get("sequence") or idx)
+                    history_rows.append(CardPromptHistory(
+                        card=card,
+                        sequence=seq,
+                        action=entry.get("action") or "generate",
+                        prompt=entry.get("prompt") or "",
+                        edit_mode=entry.get("edit_mode") or "generate",
+                        patch_payload=entry.get("patch_payload"),
+                        html_snapshot=card.html_content if idx == total_steps else "",
+                        provider=entry.get("provider") or "",
+                        model_name=entry.get("model_name") or "",
+                        input_tokens=entry.get("input_tokens"),
+                        output_tokens=entry.get("output_tokens"),
+                        latency_ms=entry.get("latency_ms"),
+                        **audit_values,
+                    ))
+            if history_rows:
+                CardPromptHistory.objects.bulk_create(history_rows)
 
         return Response(
             {"cards": CardSerializer(cards, many=True).data},

@@ -203,3 +203,64 @@ class Card(ActiveAuditFields):
 
     def __str__(self):
         return self.name
+
+
+# ------------------------------------------------------------
+# Card Prompt History
+# ------------------------------------------------------------
+
+class CardPromptHistory(ActiveAuditFields):
+    ACTION_CHOICES = [
+        ("generate", "Generate"),
+        ("edit", "Edit"),
+        ("regenerate", "Regenerate"),
+        ("revert", "Revert"),
+    ]
+    EDIT_MODE_CHOICES = [
+        ("generate", "Generate"),
+        ("css_patch", "CSS patch"),
+        ("html_patch", "HTML patch"),
+        ("full_rewrite", "Full rewrite"),
+        ("regenerate", "Regenerate"),
+        ("revert", "Revert"),
+        ("mock", "Mock"),
+    ]
+
+    card = models.ForeignKey(
+        Card,
+        on_delete=models.CASCADE,
+        related_name="prompt_histories",
+    )
+    sequence = models.PositiveIntegerField()
+    action = models.CharField(max_length=20, choices=ACTION_CHOICES)
+    prompt = models.TextField(blank=True, default="")
+    edit_mode = models.CharField(
+        max_length=20,
+        choices=EDIT_MODE_CHOICES,
+        default="generate",
+    )
+    patch_payload = models.JSONField(null=True, blank=True)
+    html_snapshot = models.TextField(blank=True, default="")
+    provider = models.CharField(max_length=32, blank=True, default="")
+    model_name = models.CharField(max_length=100, blank=True, default="")
+    input_tokens = models.PositiveIntegerField(null=True, blank=True)
+    output_tokens = models.PositiveIntegerField(null=True, blank=True)
+    latency_ms = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        db_table = "card_prompt_histories"
+        verbose_name_plural = "Card prompt histories"
+        ordering = ["sequence", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["card", "sequence"],
+                name="uniq_card_prompt_history_sequence",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["card", "sequence"]),
+            models.Index(fields=["card", "created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.card} #{self.sequence} ({self.action})"

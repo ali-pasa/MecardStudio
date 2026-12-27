@@ -13,6 +13,7 @@ from .audit import apply_request_audit
 from .models import (
     Card,
     CardCategory,
+    CardPromptHistory,
     Company,
     CompanyBrandPreference,
     Role,
@@ -175,6 +176,30 @@ class CardCategoryAdmin(AuditAdminMixin, admin.ModelAdmin):
     search_fields = ("name", "slug")
 
 
+class CardPromptHistoryInline(admin.TabularInline):
+    model = CardPromptHistory
+    extra = 0
+    can_delete = False
+    ordering = ("sequence", "id")
+    fields = (
+        "sequence",
+        "action",
+        "prompt",
+        "edit_mode",
+        "provider",
+        "model_name",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "created_by",
+        "created_at",
+    )
+    readonly_fields = fields
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 @admin.register(Card)
 class CardAdmin(AuditAdminMixin, admin.ModelAdmin):
     list_display = ("name", "preview_button", "company", "category", "is_active", "updated_at")
@@ -182,6 +207,8 @@ class CardAdmin(AuditAdminMixin, admin.ModelAdmin):
     search_fields = ("name", "public_slug", "company__company_name")
     list_select_related = ("company", "category")
     change_list_template = "admin/api/card/change_list.html"
+    change_form_template = "admin/api/card/change_form.html"
+    inlines = [CardPromptHistoryInline]
 
     def get_urls(self):
         urls = super().get_urls()
@@ -193,6 +220,16 @@ class CardAdmin(AuditAdminMixin, admin.ModelAdmin):
             ),
         ]
         return custom_urls + urls
+
+    def change_view(self, request, object_id, form_url="", extra_context=None):
+        extra_context = extra_context or {}
+        card = self.get_object(request, object_id)
+        if card is not None:
+            metadata = card.meta_data if isinstance(card.meta_data, dict) else {}
+            extra_context["card_preview_aspect_ratio"] = (
+                metadata.get("aspect_ratio") or card.category.default_aspect_ratio or "1.6:1"
+            )
+        return super().change_view(request, object_id, form_url, extra_context=extra_context)
 
     @xframe_options_sameorigin
     def preview_view(self, request, object_id):
@@ -209,14 +246,74 @@ class CardAdmin(AuditAdminMixin, admin.ModelAdmin):
         preview_html = render_preview_html(card.html_content, preview_category, card.company)
         return HttpResponse(preview_html, content_type="text/html; charset=utf-8")
 
-    @admin.display(description="Preview")
+    @admin.display(description="Preview & Prompt")
     def preview_button(self, obj):
         metadata = obj.meta_data if isinstance(obj.meta_data, dict) else {}
         return format_html(
             '<button type="button" class="card-preview-trigger" '
-            'data-preview-url="{}" data-card-name="{}" '
-            'data-aspect-ratio="{}">Preview</button>',
+            'data-card-id="{}" '
+            'data-preview-url="{}" '
+            'data-edit-url="/api/cards/{}/edit/" '
+            'data-history-url="/api/cards/{}/history/" '
+            'data-revert-url="/api/cards/{}/revert/" '
+            'data-card-name="{}" '
+            'data-aspect-ratio="{}">Preview &amp; Prompt</button>',
+            obj.pk,
             reverse("admin:api_card_preview", args=[obj.pk]),
+            obj.pk,
+            obj.pk,
+            obj.pk,
             obj.name,
-            metadata.get("aspect_ratio") or obj.category.default_aspect_ratio,
+            metadata.get("aspect_ratio") or obj.category.default_aspect_ratio or "1.6:1",
         )
+
+
+@admin.register(CardPromptHistory)
+class CardPromptHistoryAdmin(AuditAdminMixin, admin.ModelAdmin):
+    list_display = (
+        "card",
+        "sequence",
+        "action",
+        "edit_mode",
+        "short_prompt",
+        "provider",
+        "model_name",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "created_at",
+    )
+    list_filter = ("action", "edit_mode", "provider", "model_name", "created_at")
+    search_fields = ("prompt", "card__name", "card__company__company_name")
+    list_select_related = ("card", "card__company")
+    ordering = ("-created_at", "-id")
+    readonly_fields = (
+        "card",
+        "sequence",
+        "action",
+        "prompt",
+        "edit_mode",
+        "patch_payload",
+        "html_snapshot",
+        "provider",
+        "model_name",
+        "input_tokens",
+        "output_tokens",
+        "latency_ms",
+        "is_active",
+        "meta_data",
+        *AuditAdminMixin.audit_readonly_fields,
+    )
+
+    @admin.display(description="Prompt")
+    def short_prompt(self, obj):
+        text = (obj.prompt or "").strip()
+        if not text:
+            return "—"
+        return text if len(text) <= 80 else f"{text[:77]}..."
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False

@@ -74,6 +74,10 @@ AI_EXTRACTION_REASONING_EFFORT = os.getenv("AI_EXTRACTION_REASONING_EFFORT", "lo
 AI_CARD_VARIANTS_PER_CALL = max(1, int(os.getenv("AI_CARD_VARIANTS_PER_CALL", "3")))
 AI_CARD_MAX_TOKENS_PER_VARIANT = int(os.getenv("AI_CARD_MAX_TOKENS_PER_VARIANT", "4000"))
 AI_CARD_REASONING_EFFORT = os.getenv("AI_CARD_REASONING_EFFORT", "low").strip()
+# Single-card follow-up edits: patch-first JSON output + optional faster model.
+AI_CARD_EDIT_MODEL = os.getenv("AI_CARD_EDIT_MODEL", "").strip()
+AI_CARD_EDIT_REASONING_EFFORT = os.getenv("AI_CARD_EDIT_REASONING_EFFORT", "low").strip()
+AI_CARD_EDIT_MAX_TOKENS = int(os.getenv("AI_CARD_EDIT_MAX_TOKENS", "1200"))
 
 INSTALLED_APPS = [
     'django.contrib.admin',

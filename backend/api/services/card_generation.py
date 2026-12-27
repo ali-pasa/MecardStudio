@@ -7,7 +7,12 @@ import time
 from html import escape
 from bs4 import BeautifulSoup
 from django.conf import settings
-from .ai_provider import get_provider_config, generate_text
+from .ai_provider import (
+    AIResponse,
+    generate_text,
+    generate_text_with_usage,
+    get_provider_config,
+)
 
 
 # Maps required_fields (from CardCategory) to the placeholder token
@@ -215,6 +220,22 @@ REFERENCE_VARIATIONS = (
 )
 
 CARD_SIZE_STYLE_ATTR = "data-card-size"
+CARD_EDITS_STYLE_ATTR = "data-card-edits"
+
+CARD_EDIT_SYSTEM_PROMPT = (
+    "You edit an existing HTML/CSS card template. Respond with a single strict JSON object only "
+    "(no markdown, no prose).\n"
+    "Use the SMALLEST option that fulfills the instruction:\n"
+    '1. CSS-only tweaks (colors, fonts, sizes, spacing, borders, alignment, order, theme): '
+    '{"css": "<compact CSS rules overriding existing selectors>"}\n'
+    '2. Small DOM/text/label edits: '
+    '{"css": "<optional compact CSS>", "html_patches": [{"find": "<exact unique substring>", '
+    '"replace": "<replacement>"}]}\n'
+    '3. Full layout redesign only when patching cannot work: '
+    '{"full_html": "<complete HTML document>"}\n'
+    "Rules: keep every {{placeholder}} token exact, keep CSS compact with no comments, "
+    "do not invent sample data or alter canvas dimensions unless instructed."
+)
 
 
 def _card_dimensions(category):
@@ -362,12 +383,24 @@ def build_template_prompt(
     return "\n".join(lines)
 
 
-def _call_provider_with_retry(prompt, image_data_uri=None, max_tokens=None):
+def _call_provider_with_retry_usage(
+    prompt,
+    image_data_uri=None,
+    max_tokens=None,
+    purpose="card",
+    system_prompt=None,
+    json_mode=False,
+) -> AIResponse:
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         try:
-            return generate_text(
-                prompt, image_data_uri=image_data_uri, max_tokens=max_tokens, purpose="card"
+            return generate_text_with_usage(
+                prompt,
+                image_data_uri=image_data_uri,
+                max_tokens=max_tokens,
+                purpose=purpose,
+                system_prompt=system_prompt,
+                json_mode=json_mode,
             )
         except Exception as e:
             message = str(e)
@@ -378,6 +411,12 @@ def _call_provider_with_retry(prompt, image_data_uri=None, max_tokens=None):
                 time.sleep(2 * attempt)  # 2s, then 4s backoff
                 continue
             raise
+
+
+def _call_provider_with_retry(prompt, image_data_uri=None, max_tokens=None):
+    return _call_provider_with_retry_usage(
+        prompt, image_data_uri=image_data_uri, max_tokens=max_tokens, purpose="card"
+    ).text
 
 
 def _strip_fences(text):
@@ -407,6 +446,311 @@ def strip_card_size_overrides(template_html):
     for style in soup.find_all("style", attrs={CARD_SIZE_STYLE_ATTR: True}):
         style.decompose()
     return str(soup)
+
+
+def compact_html_for_edit(template_html: str) -> tuple[str, dict[str, str]]:
+    """Strip size overrides, comments, extra whitespace, and bulky inline assets
+    so edit prompts stay small while preserving assets verbatim on restore."""
+    asset_map: dict[str, str] = {}
+
+    def _stash(match):
+        key = f"__MC_ASSET_{len(asset_map)}__"
+        asset_map[key] = match.group(0)
+        return key
+
+    # Extract bulky data:image URIs and inline <svg> blocks BEFORE HTML parsing
+    # so SVG casing (e.g. viewBox) and self-closing tags are preserved verbatim.
+    raw = template_html or ""
+    raw = re.sub(
+        r"data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]{120,}",
+        _stash,
+        raw,
+    )
+    raw = re.sub(
+        r"<svg\b[^>]*>.*?</svg>",
+        lambda m: _stash(m) if len(m.group(0)) > 180 else m.group(0),
+        raw,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    cleaned = strip_card_size_overrides(raw)
+
+    # Strip HTML comments (keep nothing hidden) and collapse inter-tag whitespace.
+    cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.DOTALL)
+
+    def _minify_style(match):
+        css = re.sub(r"/\*.*?\*/", "", match.group(2), flags=re.DOTALL)
+        css = re.sub(r"\s+", " ", css).strip()
+        css = re.sub(r"\s*([{}:;,])\s*", r"\1", css)
+        css = css.replace(";}", "}")
+        return f"{match.group(1)}{css}{match.group(3)}"
+
+    cleaned = re.sub(
+        r"(<style\b[^>]*>)(.*?)(</style>)",
+        _minify_style,
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(r">\s+<", "><", cleaned).strip()
+    return cleaned, asset_map
+
+
+def restore_compacted_assets(html: str, asset_map: dict[str, str] | None) -> str:
+    if not html or not asset_map:
+        return html
+    restored = html
+    for key, value in asset_map.items():
+        restored = restored.replace(key, value)
+    return restored
+
+
+def _parse_edit_json(raw_text: str) -> dict | None:
+    text = _strip_fences(raw_text)
+    if not text:
+        return None
+    for candidate in (text,):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _replace_snippet(html: str, find: str, replace: str) -> str | None:
+    if find in html:
+        return html.replace(find, replace, 1)
+    # Fallback: whitespace-normalized single-match regex.
+    tokens = [re.escape(part) for part in re.split(r"\s+", find.strip()) if part]
+    if not tokens:
+        return None
+    pattern = r"\s+".join(tokens)
+    updated, count = re.subn(pattern, lambda _m: replace, html, count=1, flags=re.DOTALL)
+    return updated if count == 1 else None
+
+
+def _append_edit_css(html: str, css: str) -> str:
+    soup = BeautifulSoup(html, "lxml")
+    head = soup.head
+    if head is None:
+        head = soup.new_tag("head")
+        body = soup.body
+        if body is None:
+            body = soup.new_tag("body")
+            soup.append(body)
+        body.insert_before(head)
+    existing = head.find("style", attrs={CARD_EDITS_STYLE_ATTR: True})
+    css_clean = css.strip()
+    if existing is not None:
+        prev = (existing.string or existing.get_text() or "").strip()
+        existing.string = f"{prev}\n{css_clean}" if prev else css_clean
+        # Keep edit styles at end of <head> (ensure_card_styling appends size override after).
+        existing.extract()
+        head.append(existing)
+    else:
+        tag = soup.new_tag("style", attrs={CARD_EDITS_STYLE_ATTR: "1"})
+        tag.string = css_clean
+        head.append(tag)
+    return str(soup)
+
+
+def apply_card_edit_patch(
+    compacted_html: str,
+    patch_data: dict,
+    asset_map: dict[str, str] | None = None,
+) -> tuple[str | None, str, dict | None]:
+    """Apply a structured JSON edit patch to compacted HTML.
+
+    Returns (updated_html_or_None, edit_mode, stored_patch_payload).
+    """
+    if not isinstance(patch_data, dict):
+        return None, "css_patch", None
+
+    full_html = patch_data.get("full_html")
+    if isinstance(full_html, str) and full_html.strip():
+        restored = restore_compacted_assets(_strip_fences(full_html), asset_map)
+        return restored, "full_rewrite", None
+
+    html = compacted_html
+    stored_patch: dict = {}
+    html_patches = patch_data.get("html_patches")
+    applied_html_patches = False
+    if html_patches is not None:
+        if not isinstance(html_patches, list):
+            return None, "html_patch", None
+        valid_patches = []
+        for item in html_patches:
+            if not isinstance(item, dict):
+                return None, "html_patch", None
+            find = item.get("find")
+            replace = item.get("replace")
+            if not isinstance(find, str) or not find.strip() or not isinstance(replace, str):
+                return None, "html_patch", None
+            updated = _replace_snippet(html, find, replace)
+            if updated is None:
+                return None, "html_patch", None
+            html = updated
+            valid_patches.append({"find": find, "replace": replace})
+        if valid_patches:
+            applied_html_patches = True
+            stored_patch["html_patches"] = valid_patches
+
+    css = patch_data.get("css")
+    applied_css = False
+    if isinstance(css, str) and css.strip():
+        css_clean = re.sub(r"</?style[^>]*>", "", css, flags=re.IGNORECASE).strip()
+        if css_clean:
+            html = _append_edit_css(html, css_clean)
+            applied_css = True
+            stored_patch["css"] = css_clean
+
+    if not applied_css and not applied_html_patches:
+        return None, "css_patch", None
+
+    html = restore_compacted_assets(html, asset_map)
+    mode = "html_patch" if applied_html_patches else "css_patch"
+    return html, mode, stored_patch
+
+
+def _apply_mock_card_edit(previous_html: str, instruction: str) -> dict:
+    """Offline fallback edit so local dev/testing works without an API key."""
+    started = time.perf_counter()
+    text = (instruction or "").lower()
+    rules = []
+    hex_match = re.search(r"#[0-9a-fA-F]{3,6}\b", instruction or "")
+    if "dark" in text or "navy" in text or "black" in text:
+        bg = hex_match.group(0) if hex_match else "#0f172a"
+        rules.append(f".card{{background:{bg} !important;color:#f8fafc !important;}}")
+        rules.append(".card h1,.card strong{color:#f8fafc !important;}")
+        rules.append(".card .company,.card span{color:#cbd5e1 !important;}")
+    elif "light" in text or "white" in text:
+        rules.append(".card{background:#ffffff !important;color:#172b3b !important;}")
+    elif hex_match:
+        rules.append(f".card{{border-color:{hex_match.group(0)} !important;}}")
+        rules.append(f".card h1{{color:{hex_match.group(0)} !important;}}")
+    if "round" in text or "pill" in text:
+        rules.append(".card{border-radius:28px !important;}")
+    if "big" in text or "large" in text:
+        rules.append(".card h1{font-size:32px !important;}")
+    if not rules:
+        rules.append(".card{box-shadow:0 16px 36px rgba(15,35,50,.22) !important;}")
+    css = " ".join(rules)
+    base = strip_card_size_overrides(previous_html)
+    updated = _append_edit_css(base, css)
+    latency_ms = max(0, round((time.perf_counter() - started) * 1000))
+    return {
+        "html": updated,
+        "edit_mode": "mock",
+        "patch_payload": {"css": css},
+        "provider": "mock",
+        "model_name": "mock-local",
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "latency_ms": latency_ms,
+    }
+
+
+def _combine_usage(first: int | None, second: int | None) -> int | None:
+    if first is None and second is None:
+        return None
+    return (first or 0) + (second or 0)
+
+
+def edit_card_template(
+    company,
+    brand,
+    category,
+    previous_html: str,
+    instruction: str,
+) -> dict:
+    """Fast, patch-first card edit engine with 1-shot full-HTML fallback.
+
+    Returns dict with keys: html, edit_mode, patch_payload, provider,
+    model_name, input_tokens, output_tokens, latency_ms.
+    """
+    _, provider, api_key, _ = get_provider_config(purpose="card_edit")
+    if _mock_allowed(provider, api_key, None):
+        return _apply_mock_card_edit(previous_html, instruction)
+    _raise_for_missing_key(provider, api_key, None)
+
+    compacted, asset_map = compact_html_for_edit(previous_html)
+    width, height = _card_dimensions(category)
+    required_fields = card_fields_for_category(category, company)
+    tokens = ", ".join(card_placeholder(field) for field in required_fields)
+    primary = getattr(brand, "primary_color", None) or "#1f6f8b"
+    secondary = getattr(brand, "secondary_color", None) or "#172b3b"
+    accent = getattr(brand, "accent_color", None) or "#f4b942"
+
+    edit_prompt = (
+        f"INSTRUCTION: {instruction}\n"
+        f"CANVAS: {width}x{height}px | BRAND: primary={primary}, secondary={secondary}, accent={accent}\n"
+        f"REQUIRED TOKENS: {tokens}\n"
+        f"CARD HTML:\n{compacted}"
+    )
+
+    patch_max_tokens = getattr(settings, "AI_CARD_EDIT_MAX_TOKENS", 1200)
+    ai_res = _call_provider_with_retry_usage(
+        edit_prompt,
+        max_tokens=patch_max_tokens,
+        purpose="card_edit",
+        system_prompt=CARD_EDIT_SYSTEM_PROMPT,
+        json_mode=True,
+    )
+
+    patch_data = _parse_edit_json(ai_res.text)
+    if patch_data is not None:
+        patched_html, edit_mode, stored_patch = apply_card_edit_patch(
+            compacted, patch_data, asset_map
+        )
+        if patched_html:
+            patched_html = repair_missing_fields(patched_html, required_fields)
+            if is_renderable_card_template(patched_html, required_fields):
+                return {
+                    "html": patched_html,
+                    "edit_mode": edit_mode,
+                    "patch_payload": stored_patch,
+                    "provider": ai_res.provider,
+                    "model_name": ai_res.model,
+                    "input_tokens": ai_res.input_tokens,
+                    "output_tokens": ai_res.output_tokens,
+                    "latency_ms": ai_res.latency_ms,
+                }
+
+    # 1-shot full-HTML fallback when patch JSON is invalid, misses, or breaks validation.
+    fallback_prompt = (
+        f"Revise this card template. Instruction: {instruction or 'improve the design'}\n"
+        f"Keep every token ({tokens}) exactly as written, the {width}x{height}px canvas "
+        "and the brand colours unless the instruction says otherwise. Keep CSS compact. "
+        "Return the complete revised HTML only, no markdown.\n\n"
+        f"{compacted}"
+    )
+    fallback_res = _call_provider_with_retry_usage(
+        fallback_prompt,
+        max_tokens=_card_token_budget(1),
+        purpose="card_edit",
+    )
+    fallback_html = restore_compacted_assets(_strip_fences(fallback_res.text), asset_map)
+    fallback_html = repair_missing_fields(fallback_html, required_fields)
+    return {
+        "html": fallback_html,
+        "edit_mode": "full_rewrite",
+        "patch_payload": None,
+        "provider": fallback_res.provider,
+        "model_name": fallback_res.model,
+        "input_tokens": _combine_usage(ai_res.input_tokens, fallback_res.input_tokens),
+        "output_tokens": _combine_usage(ai_res.output_tokens, fallback_res.output_tokens),
+        "latency_ms": _combine_usage(ai_res.latency_ms, fallback_res.latency_ms),
+    }
 
 
 def _card_token_budget(count):
@@ -689,6 +1033,7 @@ def generate_card_variants(
     directions,
     user_prompt=None,
     reference_image_url=None,
+    telemetry_out=None,
 ):
     """Generate several templates in ONE AI request.
 
@@ -698,6 +1043,15 @@ def generate_card_variants(
     """
     _, provider, api_key, _ = get_provider_config()
     if _mock_allowed(provider, api_key, reference_image_url):
+        if isinstance(telemetry_out, dict):
+            telemetry_out.update({
+                "edit_mode": "mock",
+                "provider": "mock",
+                "model_name": "mock-local",
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "latency_ms": 0,
+            })
         return [
             render_mock_card_template(company, brand, category, design_direction=d["key"])
             for d in directions
@@ -717,9 +1071,22 @@ def generate_card_variants(
         has_reference_image=bool(reference_image_url),
         concepts=concepts,
     )
-    raw = _call_provider_with_retry(
-        prompt, image_data_uri=reference_image_url, max_tokens=_card_token_budget(len(directions))
+    ai_res = _call_provider_with_retry_usage(
+        prompt,
+        image_data_uri=reference_image_url,
+        max_tokens=_card_token_budget(len(directions)),
+        purpose="card",
     )
+    if isinstance(telemetry_out, dict):
+        telemetry_out.update({
+            "edit_mode": "generate",
+            "provider": ai_res.provider,
+            "model_name": ai_res.model,
+            "input_tokens": ai_res.input_tokens,
+            "output_tokens": ai_res.output_tokens,
+            "latency_ms": ai_res.latency_ms,
+        })
+    raw = ai_res.text
     if len(directions) == 1:
         return [_strip_fences(raw) or None]
     return split_generated_cards(raw, len(directions))

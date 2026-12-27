@@ -1,0 +1,68 @@
+<dialog class="card-preview-dialog" id="card-preview-dialog" aria-labelledby="card-preview-title">
+  <div class="card-preview-dialog__header">
+    <div class="card-preview-dialog__title-group">
+      <p class="card-preview-dialog__eyebrow">Card studio</p>
+      <h2 id="card-preview-title">Card preview</h2>
+    </div>
+    <button class="card-preview-dialog__close" type="button" data-card-preview-close aria-label="Close preview">×</button>
+  </div>
+  <div class="card-preview-dialog__body">
+    <div class="card-preview-dialog__layout">
+      <div class="card-preview-dialog__preview-col">
+        <div class="card-preview-stage" id="card-preview-stage" hidden>
+          <iframe
+            class="card-preview-frame"
+            id="card-preview-frame"
+            title="Card design preview"
+            sandbox=""
+            scrolling="no"
+          ></iframe>
+          <div class="card-preview-loading" id="card-preview-loading" role="status" aria-live="polite" hidden>
+            <span class="card-preview-spinner" aria-hidden="true"></span>
+            <span id="card-preview-loading-text">Applying changes…</span>
+          </div>
+        </div>
+        <p class="card-preview-dialog__status" id="card-preview-status" role="status" aria-live="polite"></p>
+      </div>
+
+      <aside class="card-preview-dialog__prompt-col" aria-label="Card prompting and history">
+        <div class="card-prompt-composer">
+          <h3 class="card-prompt-heading">Refine this card</h3>
+          <form class="card-prompt-form" id="card-prompt-form" onsubmit="return false;">
+            <textarea
+              class="card-prompt-input"
+              id="card-prompt-input"
+              rows="3"
+              placeholder="Describe a change… e.g. dark navy header, gold title, larger name"
+              maxlength="1000"
+              aria-label="Prompt instruction for this card"
+            ></textarea>
+            <div class="card-prompt-chips" aria-label="Quick style suggestions">
+              <button type="button" class="card-prompt-chip" data-prompt-chip="Make the card darker with high-contrast light text">Darker</button>
+              <button type="button" class="card-prompt-chip" data-prompt-chip="Make the card lighter with a crisp clean white background">Lighter</button>
+              <button type="button" class="card-prompt-chip" data-prompt-chip="Make the cardholder name larger and bolder">Bigger name</button>
+              <button type="button" class="card-prompt-chip" data-prompt-chip="Add more comfortable spacing and padding between sections">More spacing</button>
+              <button type="button" class="card-prompt-chip" data-prompt-chip="Use softer rounded corners and a subtle border">Rounder</button>
+            </div>
+            <div class="card-prompt-actions">
+              <button type="button" class="card-prompt-submit" id="card-prompt-submit">Apply</button>
+              <button type="button" class="card-prompt-undo" id="card-prompt-undo" disabled>Undo</button>
+            </div>
+          </form>
+          <p class="card-prompt-hint">Press Enter to apply · Shift+Enter for a new line. Style edits use minimal tokens.</p>
+          <div class="card-prompt-error" id="card-prompt-error" role="alert" hidden></div>
+        </div>
+
+        <div class="card-prompt-history-section">
+          <div class="card-prompt-history-header">
+            <h3 class="card-prompt-heading">Prompt history</h3>
+            <span class="card-prompt-meta" id="card-prompt-meta"></span>
+          </div>
+          <div class="card-prompt-history" id="card-prompt-history">
+            <p class="card-prompt-history__empty">Loading history…</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</dialog>

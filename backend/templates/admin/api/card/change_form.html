@@ -1,0 +1,31 @@
+{% extends "admin/change_form.html" %}
+{% load static %}
+
+{% block object-tools-items %}
+  {{ block.super }}
+  {% if original %}
+    <li>
+      <a
+        href="#"
+        class="card-preview-trigger"
+        data-card-id="{{ original.pk }}"
+        data-preview-url="{% url 'admin:api_card_preview' original.pk %}"
+        data-edit-url="/api/cards/{{ original.pk }}/edit/"
+        data-history-url="/api/cards/{{ original.pk }}/history/"
+        data-revert-url="/api/cards/{{ original.pk }}/revert/"
+        data-card-name="{{ original.name }}"
+        data-aspect-ratio="{{ card_preview_aspect_ratio|default:original.category.default_aspect_ratio|default:'1.6:1' }}"
+      >Preview &amp; Prompt</a>
+    </li>
+  {% endif %}
+{% endblock %}
+
+{% block content %}
+  {{ block.super }}
+  {% include "admin/api/card/_preview_prompt_dialog.html" %}
+{% endblock %}
+
+{% block extrahead %}
+  {{ block.super }}
+  <script defer src="{% static 'mecard/js/card_admin_preview.js' %}?v=20261227b"></script>
+{% endblock %}

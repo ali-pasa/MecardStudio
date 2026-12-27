@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import User, Role, Company, Card, CompanyBrandPreference
+from .models import User, Role, Company, Card, CardPromptHistory, CompanyBrandPreference
 
 AUDIT_READ_ONLY_FIELDS = [
     "ip_address",
@@ -92,3 +92,30 @@ class CardSerializer(serializers.ModelSerializer):
             "meta_data", *AUDIT_READ_ONLY_FIELDS,
         ]
         read_only_fields = ["html_content", "public_slug", *AUDIT_READ_ONLY_FIELDS]
+
+
+class CardPromptHistorySerializer(serializers.ModelSerializer):
+    has_snapshot = serializers.SerializerMethodField()
+
+    class Meta:
+        model = CardPromptHistory
+        fields = [
+            "id",
+            "sequence",
+            "action",
+            "prompt",
+            "edit_mode",
+            "patch_payload",
+            "provider",
+            "model_name",
+            "input_tokens",
+            "output_tokens",
+            "latency_ms",
+            "has_snapshot",
+            "meta_data",
+            *AUDIT_READ_ONLY_FIELDS,
+        ]
+        read_only_fields = fields
+
+    def get_has_snapshot(self, obj):
+        return bool(obj.html_snapshot)
